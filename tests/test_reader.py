@@ -17,7 +17,7 @@ from telethon.tl.patched import Message
 
 from savegram.archive import Archive, safe_name
 from savegram.login import connect
-from savegram.reader import PAGE, Reader
+from savegram.reader import PAGE, Reader, message_topic
 from savegram.window import Window
 
 
@@ -43,6 +43,52 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         self.client.get_messages = AsyncMock()
         self.client.download_media = AsyncMock()
         self.reader = Reader(self.archive, self.client)
+
+    async def test_forum_moves_old_note_without_redownloading_or_losing_edits(self):
+        arc = self.archive
+        arc.replace_dialogs([(10, "Проект", "Форум", False)])
+        arc.activate(10)
+        from savegram.archive import Entry
+        entry = Entry(82, STAMP, "Автор", "Старая заметка", "План.pdf", "123", 4)
+        old = arc.save(10, entry)
+        part = arc.state / "test.part"
+        part.write_bytes(b"data")
+        arc.finish_asset(old, part)
+        path = arc.folder(10) / old["filename"]
+        with path.open("a", encoding="utf-8") as f:
+            f.write("\nМоя аннотация\n")
+        msg = message(82, reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=70))
+        self.client.get_messages = AsyncMock(return_value=[msg])
+        network = AsyncMock(return_value=SimpleNamespace(topics=[],count=0))
+        network.get_messages = self.client.get_messages
+        reader = Reader(arc, network)
+        arc.store_topic(10, 70, "Обсуждение")
+        await reader.prepare_forum(10)
+        await reader.prepare_forum(10)
+        self.client.get_messages.assert_awaited_once_with(10, ids=[82])
+        self.assertFalse(path.exists())
+        [moved] = arc.rows(10, 10, 70)
+        note = arc.folder(10) / moved["filename"]
+        self.assertIn("Моя аннотация", note.read_text("utf-8"))
+        self.assertIn("(../../media/", note.read_text("utf-8"))
+        self.assertEqual((note.parent / "../../media" / moved["asset"]).read_bytes(), b"data")
+        self.assertFalse(arc.rows(10, 10, 1))
+        arc.store_topic(10, 70, "Новое имя")
+        self.assertEqual(arc.topic_folder(10, 70), note.parent.relative_to(arc.folder(10)).as_posix())
+
+    async def test_forum_routes_general_roots_direct_and_nested_replies(self):
+        self.archive.replace_dialogs([(10, "Проект", "Форум", False)])
+        self.archive.activate(10)
+        direct = message(74, reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=70))
+        nested = message(75, reply_to=types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=74, reply_to_top_id=70))
+        general = message(76, reply_to=types.MessageReplyHeader(reply_to_msg_id=33))
+        created = message(70)
+        created.action = types.MessageActionTopicCreate("Обсуждение", 0)
+        self.assertEqual([message_topic(m) for m in (created, direct, nested, general)], [70, 70, 70, 1])
+        self.client.get_messages.return_value = [nested, direct]
+        await self.reader.page(10, 100, 70)
+        self.client.get_messages.assert_awaited_once_with(10, limit=PAGE, offset_id=100, reply_to=70)
+        self.assertEqual([r["id"] for r in self.archive.rows(10, 10, 70)], [75, 74])
 
     async def test_catalog_drops_top_messages_then_blocks_inactive_requests(self):
         async def dialogs(**kwargs):

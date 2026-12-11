@@ -3,12 +3,21 @@ from datetime import datetime
 from tempfile import NamedTemporaryFile
 from pathlib import Path
 
-from telethon import types, utils
+from telethon import functions, types, utils
 from telethon.tl.custom.file import File
 
 from .archive import Entry
 
 PAGE = 30
+
+
+def message_topic(msg):
+    if isinstance(msg.action, types.MessageActionTopicCreate):
+        return msg.id
+    reply = msg.reply_to
+    if getattr(reply, "forum_topic", False):
+        return reply.reply_to_top_id or reply.reply_to_msg_id
+    return 1
 
 
 def describe(msg, title):
@@ -61,6 +70,8 @@ class Reader:
         dialogs = []
         async for d in self.client.iter_dialogs(ignore_migrated=True):
             kind = "Канал" if getattr(d.entity, "broadcast", False) else "Группа" if d.is_group else "Бот" if getattr(d.entity, "bot", False) else "Чат"
+            if getattr(d.entity, "forum", False):
+                kind = "Форум"
             dialogs.append((d.id, d.name or str(d.id), kind, bool(getattr(d.entity, "noforwards", False))))
         self.archive.replace_dialogs(dialogs)
 
@@ -79,14 +90,46 @@ class Reader:
                 continue
             entry = describe(msg, chat["title"])
             if entry is not None:
-                row = self.archive.save(chat_id, entry)
+                topic = message_topic(msg) if chat["kind"] == "Форум" else None
+                row = self.archive.save(chat_id, entry, topic)
                 if row["asset"] and not row["ready"]:
                     assets.append((msg, row))
         return assets
 
-    async def page(self, chat_id, before=0):
+    async def prepare_forum(self, chat_id):
+        if self.allowed(chat_id)["kind"] != "Форум":
+            return
+        offset_date, offset_id, offset_topic = None, 0, 0
+        seen = set()
+        while True:
+            result = await self.client(functions.messages.GetForumTopicsRequest(
+                chat_id, offset_date, offset_id, offset_topic, 100))
+            topics = [t for t in result.topics if isinstance(t, types.ForumTopic)]
+            if not any(t.id not in seen for t in topics):
+                break
+            for t in topics:
+                self.archive.store_topic(chat_id, t.id, t.title)
+                seen.add(t.id)
+            if len(seen) >= result.count:
+                break
+            tail = topics[-1]
+            dates = {m.id: m.date for m in result.messages if getattr(m, "date", None)}
+            offset_date = tail.date if result.order_by_create_date else dates.get(tail.top_message, tail.date)
+            offset_id, offset_topic = tail.top_message, tail.id
+        # Old archives stored no topic identifiers. Resolve only the IDs already on disk.
+        ids = self.archive.unclassified(chat_id)
+        for start in range(0, len(ids), 100):
+            batch = await self.client.get_messages(chat_id, ids=ids[start:start + 100])
+            for msg in batch:
+                if msg and getattr(msg, "date", None):
+                    topic = message_topic(msg)
+                    if topic is not None:
+                        self.archive.assign_topic(chat_id, msg.id, topic)
+
+    async def page(self, chat_id, before=0, topic=None):
         self.allowed(chat_id)
-        messages = await self.client.get_messages(chat_id, limit=PAGE, offset_id=before)
+        options = {"reply_to": topic} if topic is not None else {}
+        messages = await self.client.get_messages(chat_id, limit=PAGE, offset_id=before, **options)
         assets = self.record(chat_id, messages)
         return [m.id for m in messages if m], assets
 

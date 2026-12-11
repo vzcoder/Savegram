@@ -5,7 +5,7 @@ from html import escape
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMessageBox, QPushButton, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 from telethon import errors, functions
@@ -59,6 +59,7 @@ class Window(QMainWindow):
         self.archive = archive
         self.reader = None
         self.current = None
+        self.topic = None
         self.tasks = set()
         self.busy = set()
         self.queue = {}
@@ -105,6 +106,10 @@ class Window(QMainWindow):
         self.refresh = button("Обновить", lambda: self.load())
         head.addWidget(self.refresh)
         right.addLayout(head)
+        self.topics = QComboBox()
+        self.topics.setAccessibleName("Темы группы")
+        self.topics.currentIndexChanged.connect(self.select_topic)
+        right.addWidget(self.topics)
         self.stack = QStackedWidget()
         gate = QWidget()
         center = QVBoxLayout(gate)
@@ -189,6 +194,7 @@ class Window(QMainWindow):
 
     def select(self, item, previous=None):
         self.current = item.data(Qt.ItemDataRole.UserRole) if item else None
+        self.topic = None
         self.display()
         if self.current is not None and self.archive.chat(self.current)["folder"] and self.reader:
             self.load()
@@ -196,6 +202,7 @@ class Window(QMainWindow):
     def display(self):
         chat = self.archive.chat(self.current)
         active = bool(chat and chat["folder"])
+        self.populate_topics(chat)
         self.stack.setCurrentIndex(1 if active else 0)
         self.refresh.setVisible(active)
         self.title.setText(chat["title"] if chat else "Диалоги")
@@ -218,14 +225,40 @@ class Window(QMainWindow):
 
     def draw(self, chat_id, position="keep"):
         if chat_id == self.current:
-            self.feed.show_rows(chat_id, self.archive.rows(chat_id, self.limits.get(chat_id, PAGE)), position)
+            key = (chat_id, self.topic)
+            rows = [] if self.topic == 0 else self.archive.rows(chat_id, self.limits.get(key, PAGE), self.topic)
+            self.feed.setPlaceholderText("Выберите тему группы." if self.topic == 0 else "Сохранённые сообщения появятся здесь.")
+            self.feed.show_rows(chat_id, rows, position)
             QTimer.singleShot(0, self.show_ad)
+
+    def populate_topics(self, chat):
+        forum = bool(chat and chat["folder"] and chat["kind"] == "Форум")
+        self.topics.setVisible(forum)
+        self.topics.blockSignals(True)
+        self.topics.clear()
+        if forum:
+            self.topics.addItem("Выберите тему группы", 0)
+            for row in self.archive.topics(chat["id"]):
+                self.topics.addItem(row["title"], row["id"])
+            if self.archive.unclassified(chat["id"]):
+                self.topics.addItem("Тема пока не определена", -1)
+            self.topics.setCurrentIndex(max(0, self.topics.findData(self.topic)))
+        self.topic = self.topics.currentData() if forum else None
+        self.topics.blockSignals(False)
+        self.older.setVisible(self.topic != 0)
+
+    def select_topic(self):
+        self.topic = self.topics.currentData()
+        self.draw(self.current, "bottom")
+        self.older.setVisible(self.topic != 0)
+        self.controls()
+        self.load()
 
     def controls(self):
         self.connection.setEnabled(not self.connecting)
         self.connection.setText("Подключение…" if self.connecting else "Обновить диалоги" if self.reader else "Войти в Telegram")
-        self.refresh.setEnabled(self.current not in self.busy)
-        self.older.setEnabled(self.current not in self.busy)
+        self.refresh.setEnabled((self.current, self.topic) not in self.busy)
+        self.older.setEnabled((self.current, self.topic) not in self.busy)
 
     def start_connect(self, interactive):
         if not self.connecting:
@@ -268,36 +301,51 @@ class Window(QMainWindow):
     def load(self, older=False):
         chat_id = self.current
         chat = self.archive.chat(chat_id)
-        if not chat or not chat["folder"] or chat_id in self.busy:
+        key = (chat_id, self.topic)
+        if not chat or not chat["folder"] or key in self.busy:
             return
         if older:
-            self.limits[chat_id] = self.limits.get(chat_id, PAGE) + PAGE
+            if self.topic == 0:
+                return
+            self.limits[key] = self.limits.get(key, PAGE) + PAGE
             self.draw(chat_id, "prepend")
+        if self.topic == -1:
+            self.status("Локальные заметки без подтверждённой темы.", chat_id)
+            return
         if not self.reader or chat["protected"] or chat["position"] is None:
             self.status("Локальная история. Для получения новых сообщений подключитесь к Telegram.", chat_id)
             return
-        if older and chat_id in self.ended:
+        if older and key in self.ended:
             self.status("Начало истории.", chat_id)
             return
-        self.busy.add(chat_id)
+        self.busy.add(key)
         self.controls()
-        self.launch(self.fetch(chat_id, older), chat_id)
+        self.launch(self.fetch(chat_id, older, self.topic), chat_id)
 
-    async def fetch(self, chat_id, older):
+    async def fetch(self, chat_id, older, topic):
         reader = self.reader
+        key = (chat_id, topic)
         try:
             self.status("Загружаю историю…", chat_id)
             if not reader.client.is_connected():
                 await reader.client.connect()
+            if topic == 0:
+                await reader.prepare_forum(chat_id)
+                if self.current == chat_id:
+                    self.populate_topics(self.archive.chat(chat_id))
+                    self.draw(chat_id)
+                    self.status("Выберите тему для чтения.", chat_id)
+                return
             # The server cursor stays independent from cached pages, which may contain gaps.
-            before = self.cursor.get(chat_id, 0) if older else 0
-            ids, assets = await reader.page(chat_id, before)
-            self.cursor[chat_id] = min(ids, default=before)
+            before = self.cursor.get(key, 0) if older else 0
+            ids, assets = await reader.page(chat_id, before, topic)
+            self.cursor[key] = min(ids, default=before)
             if len(ids) < PAGE:
-                self.ended.add(chat_id)
+                self.ended.add(key)
             else:
-                self.ended.discard(chat_id)
-            self.draw(chat_id, "prepend" if older else "bottom")
+                self.ended.discard(key)
+            if (self.current, self.topic) == key:
+                self.draw(chat_id, "prepend" if older else "bottom")
             self.status("Страница сохранена" if ids else "Сообщений больше нет", chat_id)
             for msg, row in assets:
                 self.enqueue(chat_id, msg, row)
@@ -308,12 +356,15 @@ class Window(QMainWindow):
                     queued.add(self.transferring[1])
                 async for msg, row in reader.retry(chat_id, queued):
                     self.enqueue(chat_id, msg, row)
-                if self.current == chat_id and ids:
-                    await reader.client.send_read_acknowledge(chat_id, max_id=max(ids))
+                if (self.current, self.topic) == key and ids:
+                    if topic is None:
+                        await reader.client.send_read_acknowledge(chat_id, max_id=max(ids))
+                    else:
+                        await reader.client(functions.messages.ReadDiscussionRequest(chat_id, topic, max(ids)))
                 if self.current == chat_id:
                     await self.fetch_ad(chat_id)
         finally:
-            self.busy.discard(chat_id)
+            self.busy.discard(key)
             self.controls()
 
     def enqueue(self, chat_id, msg, row):
