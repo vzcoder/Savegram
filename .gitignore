@@ -1,0 +1,7 @@
+.venv/
+.runtime/
+.cache/
+__pycache__/
+.savegram/
+Vault/
+*.session*

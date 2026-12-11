@@ -1,0 +1,21 @@
+# Выборочная загрузка Telegram в Savegram
+
+## Какие данные приходят до активации
+
+Запрос `messages.getDialogs` возвращает описания диалогов и массив сообщений. В Telethon поле `Dialog.message` содержит последнее сообщение диалога. У метода нет параметра, который исключал бы содержимое сообщений из ответа сервера. Клиент может взять для списка название, тип и идентификатор, отбросить превью и отложить запросы истории, аватаров и вложений до активации. [Сигнатура запроса](https://core.telegram.org/method/messages.getDialogs), [схема ответа](https://core.telegram.org/constructor/messages.dialogsSlice), [поля Dialog](https://docs.telethon.dev/en/stable/modules/custom.html#telethon.tl.custom.dialog.Dialog).
+
+В Telethon 1.45.0 вызов `iter_dialogs(ignore_migrated=True)` без ограничений по папке и числу записей включает архив и пропускает старые группы, преобразованные в супергруппы. Параметр клиента `receive_updates=False` отключает подписку на обновления. Для открытия активированного диалога подходят `get_messages(peer, limit=…)` и следующая страница с `offset_id`, для файла сообщения — `download_media`. [Методы Telethon](https://docs.telethon.dev/en/stable/modules/client.html), [режим соединения MTProto](https://core.telegram.org/method/invokeWithoutUpdates).
+
+## Вход и повторный запуск
+
+Для пользовательского клиента нужны собственные `api_id` и `api_hash`. Вход по номеру использует код, способ доставки выбирает Telegram. У аккаунта с двухэтапной проверкой потребуется облачный пароль. SQLite-сессия Telethon позволяет повторно открывать приложение без нового кода и содержит ключ доступа к аккаунту. Для Savegram следует держать её отдельно от хранилища заметок. [Регистрация приложения](https://core.telegram.org/api/obtaining_api_id), [авторизация](https://core.telegram.org/api/auth), [сессии Telethon](https://docs.telethon.dev/en/stable/concepts/sessions.html).
+
+Вариант с QR-кодом требует уже авторизованного устройства и обработки события `updateLoginToken`. У Telethon метод `QRLogin.wait()` слушает это событие во время сканирования. Вход по номеру позволяет сохранить один режим соединения с отключёнными обновлениями. [Протокол QR](https://core.telegram.org/api/qr-login), [реализация QRLogin](https://github.com/LonamiWebs/Telethon/blob/v1/telethon/tl/custom/qrlogin.py#L61-L108).
+
+## Правила чтения и записи
+
+Флаг `noforwards` передаётся у чатов, каналов и сообщений. Для защищённых сообщений Telegram требует предотвращать сохранение приложенных файлов. Для постоянного хранилища Obsidian разумно целиком исключать защищённые сообщения, сообщения с `ttl_period` и вложения с `ttl_seconds`. Прочтение показанной истории поддерживает `send_read_acknowledge`. [Описание сообщения](https://core.telegram.org/constructor/message), [чат](https://core.telegram.org/constructor/chat), [канал](https://core.telegram.org/constructor/channel), [исчезающее вложение](https://core.telegram.org/constructor/messageMediaDocument), [статусы прочтения](https://docs.telethon.dev/en/stable/modules/client.html#telethon.client.messages.MessageMethods.send_read_acknowledge).
+
+Условия Telegram API требуют собственного идентификатора приложения, отдельного брендинга и поддержки официальных рекламных сообщений в каналах. При открытии канала или чата с ботом для чтения клиент должен получить доступные объявления и кэшировать ответ пять минут. Для канала объявление размещается внизу истории, для бота — над историей. Просмотр регистрируется при появлении всего текста на экране, переход — при клике пользователя. [Условия API](https://core.telegram.org/api/terms), [отображение и учёт объявлений](https://core.telegram.org/api/sponsored-messages).
+
+У опубликованной Telethon 1.45.0 аргументы запросов для объявлений проверены по Python-коду внутри wheel. `GetSponsoredMessagesRequest(peer, msg_id=None)` принимает диалог и опциональный ID для полноэкранного видео. Размер выдачи определяет сервер. `ViewSponsoredMessageRequest(random_id=…)` и `ClickSponsoredMessageRequest(random_id=…)` принимают байтовый идентификатор объявления. У последнего метода первые два позиционных аргумента — флаги для медиа, поэтому идентификатор следует передавать по имени. [Пакет 1.45.0](https://pypi.org/project/Telethon/1.45.0/), [TL-схема](https://core.telegram.org/api/sponsored-messages).
